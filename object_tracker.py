@@ -2,22 +2,45 @@ import cv2
 import numpy as np
 from collections import deque
 
-# HSV ranges tuned for the table setup:
-#   - black background, red + yellow paper sides, blue 3D-printed arm, white balls.
+# HSV ranges tuned for the sorting-station setup:
+#   - red paper = the FLOOR / work surface
+#   - blue 3D-printed arm with a gripper "mouth"
+#   - white (and, later, other coloured) balls fed in by the assembly line.
 
-# White balls: low saturation, high value.
-WHITE_LOWER = np.array([0,   0, 200])
-WHITE_UPPER = np.array([179, 50, 255])
+# ---------------------------------------------------------------------------
+# SORTING RULES  —  this is the "business logic" knob.
+# Map a ball colour to the side the gripper should drop it on.
+# Add more colours here to extend the sorter (e.g. "blue": "LEFT").
+# ---------------------------------------------------------------------------
+SORT_RULES = {
+    "green": "RIGHT",
+    "blue":  "LEFT",
+}
+DEFAULT_SIDE = "RIGHT"   # used for any colour not listed above
 
-# Red wraps around hue=0, so two sub-ranges.
+# HSV ranges per ball colour. The detector looks for ANY of these on the floor
+# and then classifies each blob by the colour mask that covers its centre.
+# Each colour maps to a list of (lower, upper) ranges (some colours wrap hue).
+BALL_COLORS = {
+    # Pale yellow-green ball. Widen/narrow against your lighting if it misses
+    # the ball or grabs the background (H≈30-90 covers yellow-green to green).
+    "green":  [(np.array([30,  45,  60]), np.array([80, 255, 255]))],
+    # Pale/light blue ball. Saturation is capped BELOW the arm's blue (the arm
+    # uses S>=120) so the blue 3D-printed arm isn't mistaken for a ball, and the
+    # high V floor drops the darker arm too. Tune S/V if it misses the ball or
+    # starts grabbing the arm/background.
+    "blue":   [(np.array([82,  25, 150]), np.array([128, 115, 255]))],
+    # --- examples for future colours (tune, then add to SORT_RULES) ---
+    # "white":  [(np.array([0,   0, 200]),  np.array([179, 60, 255]))],
+    # "red":    [(np.array([0,  120, 80]),  np.array([10,  255, 255])),
+    #            (np.array([170,120, 80]),  np.array([179, 255, 255]))],
+}
+
+# Red FLOOR wraps around hue=0, so two sub-ranges.
 RED_LOWER_1 = np.array([0,   110, 70])
 RED_UPPER_1 = np.array([10,  255, 255])
 RED_LOWER_2 = np.array([170, 110, 70])
 RED_UPPER_2 = np.array([179, 255, 255])
-
-# Yellow paper.
-YELLOW_LOWER = np.array([15, 40, 140])
-YELLOW_UPPER = np.array([40, 255, 255])
 
 # Blue 3D-printed arm.
 BLUE_LOWER = np.array([95,  120, 60])
@@ -102,46 +125,36 @@ def _farthest_geodesic(skel, start_xy):
     return best, best_d
 
 
-class SceneTracker:
-    """Detects red zone, yellow zone, blue arm tip, and white balls per zone."""
+class SortStationTracker:
+    """Detects the red FLOOR, the blue arm + gripper mouth, and coloured balls.
+
+    The business logic is colour-based sorting: each detected ball is tagged
+    with a colour and the side (LEFT/RIGHT) the gripper should drop it on,
+    according to SORT_RULES.
+    """
 
     def __init__(self):
-        self.red_box    = None   # (x,y,w,h)
-        self.yellow_box = None
+        self.floor_box   = None  # (x,y,w,h) of the red work surface
         self.arm_center  = None  # centroid of the blue mass (base area)
-        self.arm_gripper = None  # gripper tip (auto-detected OR template-tracked)
+        self.arm_gripper = None  # gripper tip / "mouth" (auto-detected OR template)
         # Template tracking — set by calibrate_gripper(); drives arm_gripper.
         self._gripper_template = None
         self._gripper_last = None
         self._gripper_search_radius = 90
         self.gripper_conf = 0.0
-        self.balls_in_red    = []   # list of (cx, cy, radius)
-        self.balls_in_yellow = []
-        self.all_balls       = []   # every detected white ball, regardless of zone
+        # Each ball: {"pos": (cx,cy), "r": r, "color": name, "side": "LEFT"/"RIGHT"}
+        self.balls = []
 
-        # Locked-ball tracking
-        self.locked = False
-        # Each item: {"id", "pos": (x,y), "r", "status": "pending"|"done", "miss": int}
-        self.locked_balls = []
-        self._match_radius = 90
-        self._yellow_baseline = 0  # # of yellow balls at lock time
-
-    # ---------- zone detection ----------
-    def _detect_zones(self, hsv):
+    # ---------- floor detection ----------
+    def _detect_floor(self, hsv):
         red_mask = cv2.inRange(hsv, RED_LOWER_1, RED_UPPER_1) | \
                    cv2.inRange(hsv, RED_LOWER_2, RED_UPPER_2)
-        yellow_mask = cv2.inRange(hsv, YELLOW_LOWER, YELLOW_UPPER)
-        red_mask    = _clean(red_mask, k=7, iters=2)
-        yellow_mask = _clean(yellow_mask, k=7, iters=2)
+        red_mask = _clean(red_mask, k=7, iters=2)
+        red_c = _largest_contour(red_mask, min_area=3000)
+        self.floor_box = cv2.boundingRect(red_c) if red_c is not None else None
+        return red_mask
 
-        red_c    = _largest_contour(red_mask,    min_area=3000)
-        yellow_c = _largest_contour(yellow_mask, min_area=3000)
-
-        self.red_box    = cv2.boundingRect(red_c)    if red_c    is not None else None
-        self.yellow_box = cv2.boundingRect(yellow_c) if yellow_c is not None else None
-        return red_mask, yellow_mask
-
-    # ---------- arm detection ----------
+    # ---------- arm / gripper-mouth detection ----------
     def _detect_arm(self, hsv):
         blue_mask = cv2.inRange(hsv, BLUE_LOWER, BLUE_UPPER)
         # Aggressive cleaning so wires / specular highlights don't survive.
@@ -166,15 +179,8 @@ class SceneTracker:
         if self._gripper_template is not None:
             return blue_mask
 
-        # Gripper-tip estimate — skeleton-based:
-        #   1. Build an arm-only mask (largest contour filled).
-        #   2. Skeletonize it (medial axis).
-        #   3. Find all skeleton endpoints.
-        #   4. Pick the base endpoint = endpoint closest to the bbox bottom-center.
-        #   5. BFS along the skeleton from the base endpoint; the farthest
-        #      skeleton pixel (by hop count) is the gripper tip.
-        # This follows the kinematic chain instead of straight-line distance, so
-        # the elbow corner can't masquerade as the gripper.
+        # Gripper-tip estimate — skeleton-based (follows the kinematic chain so
+        # the elbow corner can't masquerade as the gripper/mouth).
         x, y, w, h = cv2.boundingRect(arm_c)
         base_x = x + w // 2
         base_y = y + h - 1  # inside the bbox
@@ -205,17 +211,25 @@ class SceneTracker:
 
         return blue_mask
 
-    # ---------- ball detection ----------
-    def _detect_balls(self, hsv, red_mask, yellow_mask):
-        white_mask = cv2.inRange(hsv, WHITE_LOWER, WHITE_UPPER)
-        white_mask = _clean(white_mask, k=5, iters=1)
+    # ---------- ball detection + colour classification ----------
+    def _detect_balls(self, hsv):
+        self.balls = []
+        # Build one mask per colour, plus a combined mask for contour finding.
+        masks = {}
+        combined = None
+        for name, ranges in BALL_COLORS.items():
+            m = None
+            for lo, hi in ranges:
+                part = cv2.inRange(hsv, lo, hi)
+                m = part if m is None else (m | part)
+            m = _clean(m, k=5, iters=1)
+            masks[name] = m
+            combined = m if combined is None else (combined | m)
+        if combined is None:
+            return None
 
-        contours, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL,
+        contours, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_SIMPLE)
-        self.balls_in_red.clear()
-        self.balls_in_yellow.clear()
-        self.all_balls.clear()
-
         for c in contours:
             area = cv2.contourArea(c)
             if area < 150 or area > 8000:
@@ -231,33 +245,34 @@ class SceneTracker:
             circularity = 4 * np.pi * area / (perim * perim)
             if circularity < 0.55:
                 continue
-            self.all_balls.append((cx, cy, r))
-            # Classify by which zone mask the center sits in.
-            in_red = in_yellow = False
-            if 0 <= cy < red_mask.shape[0] and 0 <= cx < red_mask.shape[1]:
-                in_red    = bool(red_mask[cy, cx])
-                in_yellow = bool(yellow_mask[cy, cx])
-            if not (in_red or in_yellow):
-                # Fall back to bounding-box test for balls near paper edge / arm shadow.
-                if self.red_box and _inside_box(cx, cy, self.red_box):
-                    in_red = True
-                elif self.yellow_box and _inside_box(cx, cy, self.yellow_box):
-                    in_yellow = True
-            if in_red:
-                self.balls_in_red.append((cx, cy, r))
-            elif in_yellow:
-                self.balls_in_yellow.append((cx, cy, r))
+            color = self._classify(masks, cx, cy)
+            side = SORT_RULES.get(color, DEFAULT_SIDE)
+            self.balls.append({"pos": (cx, cy), "r": r,
+                               "color": color, "side": side})
+        return combined
 
-        return white_mask
+    @staticmethod
+    def _classify(masks, cx, cy):
+        """Decide a ball's colour by which colour mask covers its centre."""
+        for name, m in masks.items():
+            if 0 <= cy < m.shape[0] and 0 <= cx < m.shape[1] and m[cy, cx]:
+                return name
+        # Fallback: whichever mask has the most pixels in a small patch.
+        best_name, best_count = None, 0
+        for name, m in masks.items():
+            patch = m[max(0, cy - 5):cy + 6, max(0, cx - 5):cx + 6]
+            cnt = int((patch > 0).sum())
+            if cnt > best_count:
+                best_name, best_count = name, cnt
+        return best_name or next(iter(BALL_COLORS), "white")
 
+    # ---------- main update ----------
     def update(self, frame):
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        red_mask, yellow_mask = self._detect_zones(hsv)
+        self._detect_floor(hsv)
         self._detect_arm(hsv)
         self._track_gripper(frame)
-        self._detect_balls(hsv, red_mask, yellow_mask)
-        if self.locked:
-            self._update_locked()
+        self._detect_balls(hsv)
 
     # ---------- gripper calibration ----------
     def calibrate_gripper(self, frame, click_x, click_y, half=16):
@@ -304,130 +319,43 @@ class SceneTracker:
             self.arm_gripper = (nx, ny)
         # On low confidence we keep the last known gripper position (coasting).
 
-    # ---------- locking / tracking ----------
-    def lock_current(self):
-        """Snapshot current red-zone balls as the fixed working set (IDs 1..N)."""
-        self.locked_balls = [
-            {"id": i, "pos": (cx, cy), "r": r, "status": "pending", "miss": 0}
-            for i, (cx, cy, r) in enumerate(self.balls_in_red, start=1)
-        ]
-        self._yellow_baseline = len(self.balls_in_yellow)
-        self.locked = True
+    # ---------- sorting helpers ----------
+    def ball_at_mouth(self, point, radius=130):
+        """The ball currently presented to the gripper mouth.
 
-    def delivered_count(self):
-        """How many balls now appear on the yellow side beyond the lock-time baseline."""
-        return max(0, len(self.balls_in_yellow) - self._yellow_baseline)
-
-    def done_count(self):
-        return sum(1 for lb in self.locked_balls if lb["status"] == "done")
-
-    def new_drop_detected(self):
-        """True if a ball arrived in yellow that hasn't been accounted for yet."""
-        return self.delivered_count() > self.done_count()
-
-    def unlock(self):
-        self.locked = False
-        self.locked_balls = []
-
-    def _update_locked(self):
-        """Match every locked ball (including ones already marked done) to the
-        nearest detected white ball, and refresh status from current zone."""
-        used = set()
-        for lb in self.locked_balls:
-            lx, ly = lb["pos"]
-            best, best_d = None, self._match_radius ** 2
-            for j, (cx, cy, _r) in enumerate(self.all_balls):
-                if j in used:
-                    continue
-                d = (cx - lx) ** 2 + (cy - ly) ** 2
+        If we know where the gripper is, that's the nearest ball within `radius`.
+        Otherwise we assume the topmost ball (the assembly line feeds in toward
+        the arm) is the one being presented.
+        """
+        if not self.balls:
+            return None
+        if point is not None:
+            px, py = point
+            best, best_d = None, radius * radius
+            for b in self.balls:
+                bx, by = b["pos"]
+                d = (bx - px) ** 2 + (by - py) ** 2
                 if d < best_d:
-                    best, best_d = j, d
-            if best is not None:
-                cx, cy, r = self.all_balls[best]
-                lb["pos"] = (cx, cy)
-                lb["r"] = r
-                lb["miss"] = 0
-                used.add(best)
-            else:
-                lb["miss"] += 1
+                    best, best_d = b, d
+            return best
+        return min(self.balls, key=lambda b: b["pos"][1])
 
-            # Status follows current zone. Only flip status when we have a
-            # fresh detection — if we're coasting on a stale position, leave
-            # the previous status alone.
-            if lb["miss"] == 0 and self.yellow_box is not None:
-                in_yellow = _inside_box(lb["pos"][0], lb["pos"][1], self.yellow_box)
-                if in_yellow:
-                    lb["status"] = "done"
-                elif lb["status"] == "done":
-                    lb["status"] = "pending"
-
-    def pending_locked(self):
-        return [lb for lb in self.locked_balls if lb["status"] == "pending"]
-
-    def closest_pending_to(self, point):
-        pend = self.pending_locked()
-        if not pend or point is None:
-            return None
-        px, py = point
-        return min(pend, key=lambda lb: (lb["pos"][0] - px) ** 2
-                                       + (lb["pos"][1] - py) ** 2)
-
-    def mark_done(self, ball_id):
-        for lb in self.locked_balls:
-            if lb["id"] == ball_id:
-                lb["status"] = "done"
-                return
-
-    # ---------- helpers ----------
-    def yellow_drop_point(self):
-        if self.yellow_box is None:
-            return None
-        x, y, w, h = self.yellow_box
-        return (x + w // 2, y + h // 2)
-
-    def closest_red_ball_to(self, point):
-        if not self.balls_in_red or point is None:
-            return None
-        px, py = point
-        return min(self.balls_in_red,
-                   key=lambda b: (b[0] - px) ** 2 + (b[1] - py) ** 2)
-
+    # ---------- drawing ----------
     def draw(self, frame):
-        if self.red_box is not None:
-            x, y, w, h = self.red_box
+        if self.floor_box is not None:
+            x, y, w, h = self.floor_box
             cv2.rectangle(frame, (x, y), (x + w, y + h), (60, 60, 220), 2)
-            cv2.putText(frame, "RED ZONE", (x + 4, y + 20),
+            cv2.putText(frame, "FLOOR (red)", (x + 4, y + 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (60, 60, 220), 2)
-        if self.yellow_box is not None:
-            x, y, w, h = self.yellow_box
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 220, 220), 2)
-            cv2.putText(frame, "YELLOW ZONE", (x + 4, y + 20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 220), 2)
 
-        if not self.locked:
-            for cx, cy, r in self.balls_in_red:
-                cv2.circle(frame, (cx, cy), r, (60, 60, 220), 2)
-                cv2.circle(frame, (cx, cy), 3, (60, 60, 220), -1)
-            for cx, cy, r in self.balls_in_yellow:
-                cv2.circle(frame, (cx, cy), r, (0, 220, 220), 2)
-                cv2.circle(frame, (cx, cy), 3, (0, 220, 220), -1)
-        else:
-            for lb in self.locked_balls:
-                cx, cy = lb["pos"]
-                r = max(10, lb["r"])
-                if lb["status"] == "done":
-                    color = (120, 120, 120)
-                elif lb["miss"] > 0:
-                    color = (0, 165, 255)  # orange = coasting on last pos
-                else:
-                    color = (60, 200, 60)
-                cv2.circle(frame, (cx, cy), r, color, 2)
-                cv2.circle(frame, (cx, cy), 3, color, -1)
-                tag = f"ball#{lb['id']}"
-                if lb["status"] == "done":
-                    tag += " (done)"
-                cv2.putText(frame, tag, (cx - 25, cy - r - 6),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+        for b in self.balls:
+            cx, cy = b["pos"]
+            r = max(10, b["r"])
+            cv2.circle(frame, (cx, cy), r, (60, 200, 60), 2)
+            cv2.circle(frame, (cx, cy), 3, (60, 200, 60), -1)
+            cv2.putText(frame, f"{b['color']} -> {b['side']}",
+                        (cx - 30, cy - r - 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (60, 200, 60), 2)
 
         if self.arm_center is not None:
             cv2.circle(frame, self.arm_center, 8, (255, 80, 80), 1)
@@ -437,7 +365,7 @@ class SceneTracker:
         if self.arm_gripper is not None:
             cv2.drawMarker(frame, self.arm_gripper, (255, 80, 255),
                            cv2.MARKER_CROSS, 18, 2)
-            tag = "GRIPPER"
+            tag = "MOUTH"
             if self._gripper_template is not None:
                 tag += f" ({self.gripper_conf:.2f})"
             cv2.putText(frame, tag,
